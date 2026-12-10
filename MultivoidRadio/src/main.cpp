@@ -1,0 +1,124 @@
+// MultivoidRadio v0.1 (stage 1) -- надстройка над Multivoid 0.9.292.
+// Делает: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
+// Не делает пока: громкость на стороне слушателя (нужен лог этого этапа).
+#include <windows.h>
+#include <psapi.h>
+#include <intrin.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "MinHook.h"
+
+// ---- RVA сборки Multivoid 0.9.292 (main.dll), найдены разбором бинарника ----
+static constexpr uint64_t kRvaPushFrame  = 0x5500b0;  // Capture::PushFrame(this, frame*)
+static constexpr uint64_t kRvaPttRet     = 0x54ff37;  // адрес возврата из GetAsyncKeyState(pttVk)
+static constexpr uint64_t kRvaPttSite    = 0x54ff2b;  // mov ecx,[rbx+0x1554]; call [GetAsyncKeyState]
+static const uint8_t kSigPushFrame[] = {0x44,0x8b,0x89,0x3c,0x15,0x00,0x00,0x44,0x8b,0x81,0x38,0x15,0x00,0x00,0x41,0x8b,0xc1,0x41,0x2b,0xc0};
+static const uint8_t kSigPttSite[]   = {0x8b,0x8b,0x54,0x15,0x00,0x00,0xff,0x15};
+static constexpr uint8_t kFlagRadio  = 0x04;
+
+static FILE* g_log = nullptr;
+static char  g_dir[MAX_PATH];
+static std::atomic<bool> g_radio{false};
+static std::atomic<uint32_t> g_framesFlagged{0}, g_pttSpoofs{0};
+static uintptr_t g_mvBase = 0;
+
+static void Log(const char* fmt, ...) {
+  if (!g_log) return;
+  SYSTEMTIME t; GetLocalTime(&t);
+  fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+  va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+  fputc('\n', g_log); fflush(g_log);
+}
+
+static SHORT (WINAPI* o_GetAsyncKeyState)(int) = nullptr;
+static SHORT WINAPI h_GetAsyncKeyState(int vk) {
+  SHORT r = o_GetAsyncKeyState(vk);
+  if (g_radio.load(std::memory_order_relaxed) &&
+      (uintptr_t)_ReturnAddress() == g_mvBase + kRvaPttRet) {  // только вызов PTT внутри Multivoid
+    if (g_pttSpoofs.fetch_add(1) == 0) Log("PTT spoof: first activation (vk=0x%X)", vk);
+    return (SHORT)0x8001;
+  }
+  return r;
+}
+
+static void (*o_PushFrame)(void*, uint8_t*) = nullptr;
+static void h_PushFrame(void* self, uint8_t* frame) {
+  if (g_radio.load(std::memory_order_relaxed) && frame && frame[0] == 0) {
+    frame[0] |= kFlagRadio;
+    uint32_t n = g_framesFlagged.fetch_add(1) + 1;
+    if (n == 1 || n % 250 == 0) Log("frames flagged radio: %u", n);
+  }
+  o_PushFrame(self, frame);
+}
+
+static bool Matches(uintptr_t addr, const uint8_t* sig, size_t n) {
+  __try { return memcmp((void*)addr, sig, n) == 0; } __except (1) { return false; }
+}
+
+static uintptr_t FindMultivoid() {
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     (LPCWSTR)&FindMultivoid, &self);
+  HMODULE mods[1024]; DWORD need = 0;
+  if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) return 0;
+  for (DWORD i = 0; i < need / sizeof(HMODULE); ++i) {
+    if (mods[i] == self) continue;
+    if (GetProcAddress(mods[i], "start_mod") && GetProcAddress(mods[i], "SteamNetworkingSockets_LibV12"))
+      return (uintptr_t)mods[i];
+  }
+  return 0;
+}
+
+static DWORD WINAPI Worker(LPVOID) {
+  GetModuleFileNameA(nullptr, g_dir, MAX_PATH);
+  char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
+  char p[MAX_PATH]; snprintf(p, MAX_PATH, "%s\\MultivoidRadio.log", g_dir);
+  g_log = fopen(p, "w");
+  Log("MultivoidRadio stage1 started");
+
+  for (int i = 0; i < 480 && !g_mvBase; ++i) { g_mvBase = FindMultivoid(); if (!g_mvBase) Sleep(500); }
+  if (!g_mvBase) { Log("Multivoid module not found -- giving up"); return 0; }
+  Log("Multivoid module at %p", (void*)g_mvBase);
+
+  if (!Matches(g_mvBase + kRvaPushFrame, kSigPushFrame, sizeof(kSigPushFrame)) ||
+      !Matches(g_mvBase + kRvaPttSite,   kSigPttSite,   sizeof(kSigPttSite))) {
+    Log("UNSUPPORTED Multivoid build (signatures differ from 0.9.292) -- hooks NOT installed");
+    return 0;
+  }
+  Log("signatures OK (0.9.292)");
+
+  MH_Initialize();
+  HMODULE u32 = GetModuleHandleA("user32.dll");
+  bool ok = MH_CreateHook((void*)GetProcAddress(u32, "GetAsyncKeyState"), (void*)h_GetAsyncKeyState, (void**)&o_GetAsyncKeyState) == MH_OK
+         && MH_CreateHook((void*)(g_mvBase + kRvaPushFrame), (void*)h_PushFrame, (void**)&o_PushFrame) == MH_OK
+         && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+  Log("hooks installed: %s", ok ? "yes" : "NO");
+
+  char sp[MAX_PATH]; snprintf(sp, MAX_PATH, "%s\\MultivoidRadio.state", g_dir);
+  bool last = false;
+  for (;;) {                       // опрос файла состояния от Lua
+    bool on = false;
+    if (FILE* f = fopen(sp, "rb")) { on = (fgetc(f) == '1'); fclose(f); }
+    if (on != last) { Log("radio %s", on ? "PRESSED (LMB with radio)" : "released"); last = on; }
+    g_radio.store(on);
+    Sleep(10);
+  }
+}
+
+static uint64_t Stub() { return 0; }
+static void* g_vtbl[64];
+struct Dummy { void** vtbl; };
+static Dummy g_dummy{g_vtbl};
+
+extern "C" __declspec(dllexport) void* start_mod() {
+  static std::atomic<bool> once{false};
+  if (!once.exchange(true)) {
+    for (auto& p : g_vtbl) p = (void*)&Stub;
+    CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+  }
+  return &g_dummy;
+}
+extern "C" __declspec(dllexport) void uninstall_mod(void*) {}
