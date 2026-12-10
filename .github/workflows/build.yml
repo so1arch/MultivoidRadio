@@ -1,0 +1,20 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S MultivoidRadio -B build -A x64
+      - run: cmake --build build --config Release
+      - name: package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pkg/MultivoidRadio/dlls, pkg/MultivoidRadio/Scripts | Out-Null
+          Copy-Item build/Release/main.dll pkg/MultivoidRadio/dlls/main.dll
+          Copy-Item MultivoidRadio/Scripts/main.lua pkg/MultivoidRadio/Scripts/main.lua
+          New-Item -ItemType File -Force -Path pkg/MultivoidRadio/enabled.txt | Out-Null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultivoidRadio
+          path: pkg/
