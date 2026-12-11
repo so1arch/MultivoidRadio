@@ -1,4 +1,4 @@
-// MultivoidRadio v0.4 (stage 3) -- надстройка над Multivoid 0.9.292.
+// MultivoidRadio v0.5 (stage 3) -- надстройка над Multivoid 0.9.292.
 // Передача: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
 // Приём:    кадры с битом 0x04 звучат на полной громкости независимо от расстояния (у слушателя тоже должен стоять этот мод)
 //           -- но только если у слушателя есть пульт (Lua пишет MultivoidRadio.has). Без пульта: обычный голос по расстоянию.
@@ -121,7 +121,7 @@ static DWORD WINAPI Worker(LPVOID) {
   char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
   char p[MAX_PATH]; snprintf(p, MAX_PATH, "%s\\MultivoidRadio.log", g_dir);
   g_log = fopen(p, "w");
-  Log("MultivoidRadio stage3 v0.4 started");
+  Log("MultivoidRadio stage3 v0.5 started");
 
   for (int i = 0; i < 480 && !g_mvBase; ++i) { g_mvBase = FindMultivoid(); if (!g_mvBase) Sleep(500); }
   if (!g_mvBase) { Log("Multivoid module not found -- giving up"); return 0; }
