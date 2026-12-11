@@ -1,4 +1,4 @@
-// MultivoidRadio v0.3 (stage 3) -- надстройка над Multivoid 0.9.292.
+// MultivoidRadio v0.4 (stage 3) -- надстройка над Multivoid 0.9.292.
 // Передача: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
 // Приём:    кадры с битом 0x04 звучат на полной громкости независимо от расстояния (у слушателя тоже должен стоять этот мод)
 //           -- но только если у слушателя есть пульт (Lua пишет MultivoidRadio.has). Без пульта: обычный голос по расстоянию.
@@ -121,7 +121,7 @@ static DWORD WINAPI Worker(LPVOID) {
   char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
   char p[MAX_PATH]; snprintf(p, MAX_PATH, "%s\\MultivoidRadio.log", g_dir);
   g_log = fopen(p, "w");
-  Log("MultivoidRadio stage3 started");
+  Log("MultivoidRadio stage3 v0.4 started");
 
   for (int i = 0; i < 480 && !g_mvBase; ++i) { g_mvBase = FindMultivoid(); if (!g_mvBase) Sleep(500); }
   if (!g_mvBase) { Log("Multivoid module not found -- giving up"); return 0; }
@@ -149,17 +149,25 @@ static DWORD WINAPI Worker(LPVOID) {
   char hp[MAX_PATH]; snprintf(hp, MAX_PATH, "%s\\MultivoidRadio.has", g_dir);
   bool last = false, lastHas = true; int tick = 0;
   for (;;) {                       // опрос файла состояния от Lua
-    bool on = false;
-    if (FILE* f = fopen(sp, "rb")) { on = (fgetc(f) == '1'); fclose(f); }
+    // файл читаем только если изменилось время записи (не открываем файл 100 раз в секунду)
+    static FILETIME lastWrite{};
+    static bool on_cached = false;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA(sp, GetFileExInfoStandard, &fad) &&
+        CompareFileTime(&fad.ftLastWriteTime, &lastWrite) != 0) {
+      lastWrite = fad.ftLastWriteTime;
+      if (FILE* f = fopen(sp, "rb")) { on_cached = (fgetc(f) == '1'); fclose(f); }
+    }
+    bool on = on_cached;
     if (on != last) { Log("radio %s", on ? "PRESSED (LMB with radio)" : "released"); last = on; }
     g_radio.store(on);
-    if (++tick % 25 == 0) {          // раз в ~250 мс: есть ли пульт у игрока (файл от Lua; нет файла => считаем, что есть)
+    if (++tick % 17 == 0) {          // раз в ~250 мс: есть ли пульт у игрока (файл от Lua; нет файла => считаем, что есть)
       bool has = true;
       if (FILE* f = fopen(hp, "rb")) { has = (fgetc(f) == '1'); fclose(f); }
       if (has != lastHas) { Log("listener has remote: %s", has ? "yes" : "no"); lastHas = has; }
       g_hasRemote.store(has);
     }
-    Sleep(10);
+    Sleep(15);
   }
 }
 
