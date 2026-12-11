@@ -1,6 +1,6 @@
-// MultivoidRadio v0.1 (stage 1) -- надстройка над Multivoid 0.9.292.
-// Делает: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
-// Не делает пока: громкость на стороне слушателя (нужен лог этого этапа).
+// MultivoidRadio v0.2 (stage 2) -- надстройка над Multivoid 0.9.292.
+// Передача: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
+// Приём:    кадры с битом 0x04 звучат на полной громкости независимо от расстояния (у слушателя тоже должен стоять этот мод).
 #include <windows.h>
 #include <psapi.h>
 #include <intrin.h>
@@ -12,17 +12,28 @@
 #include "MinHook.h"
 
 // ---- RVA сборки Multivoid 0.9.292 (main.dll), найдены разбором бинарника ----
-static constexpr uint64_t kRvaPushFrame  = 0x5500b0;  // Capture::PushFrame(this, frame*)
-static constexpr uint64_t kRvaPttRet     = 0x54ff37;  // адрес возврата из GetAsyncKeyState(pttVk)
-static constexpr uint64_t kRvaPttSite    = 0x54ff2b;  // mov ecx,[rbx+0x1554]; call [GetAsyncKeyState]
-static const uint8_t kSigPushFrame[] = {0x44,0x8b,0x89,0x3c,0x15,0x00,0x00,0x44,0x8b,0x81,0x38,0x15,0x00,0x00,0x41,0x8b,0xc1,0x41,0x2b,0xc0};
-static const uint8_t kSigPttSite[]   = {0x8b,0x8b,0x54,0x15,0x00,0x00,0xff,0x15};
-static constexpr uint8_t kFlagRadio  = 0x04;
+static constexpr uint64_t kRvaPushFrame    = 0x5500b0;  // Capture::PushFrame(this, frame*)
+static constexpr uint64_t kRvaPttRet       = 0x54ff37;  // адрес возврата из GetAsyncKeyState(pttVk)
+static constexpr uint64_t kRvaPttSite      = 0x54ff2b;
+static constexpr uint64_t kRvaProcessFrame = 0x5509b0;  // Playback::ProcessFrame(this, channel*, frame*)
+static constexpr uint64_t kRvaSetSpeakerPos= 0x551a90;  // Playback::SetSpeakerPos(this, slot, x, y, z, valid)
+static constexpr size_t   kChannelStride   = 0x18450;
+static constexpr size_t   kListenerPos     = 0x61140;   // float x,y,z слушателя внутри Playback
+static constexpr int      kMaxSlots        = 4;
+
+static const uint8_t kSigPushFrame[]    = {0x44,0x8b,0x89,0x3c,0x15,0x00,0x00,0x44,0x8b,0x81,0x38,0x15,0x00,0x00,0x41,0x8b,0xc1,0x41,0x2b,0xc0};
+static const uint8_t kSigPttSite[]      = {0x8b,0x8b,0x54,0x15,0x00,0x00,0xff,0x15};
+static const uint8_t kSigProcessFrame[] = {0x40,0x53,0x56,0x41,0x56,0x48,0x81,0xec,0x60,0x0f,0x00,0x00,0x48,0x8b,0x05};
+static const uint8_t kSigSetSpeakerPos[]= {0x83,0xfa,0x03,0x77,0x37,0xf3,0x0f,0x10,0x44,0x24,0x28,0x48,0x63,0xc2,0x48,0x69,0xd0,0x50,0x84,0x01,0x00};
+static constexpr uint8_t kFlagRadio = 0x04;
+static constexpr uint8_t kFlagStop  = 0x02;
 
 static FILE* g_log = nullptr;
 static char  g_dir[MAX_PATH];
 static std::atomic<bool> g_radio{false};
 static std::atomic<uint32_t> g_framesFlagged{0}, g_pttSpoofs{0};
+static std::atomic<uint64_t> g_radioUntil[kMaxSlots];   // до какого момента (мс) слот говорит по рации
+static std::atomic<uint32_t> g_rxCount[kMaxSlots];
 static uintptr_t g_mvBase = 0;
 
 static void Log(const char* fmt, ...) {
@@ -33,6 +44,7 @@ static void Log(const char* fmt, ...) {
   fputc('\n', g_log); fflush(g_log);
 }
 
+// ---------------- передача ----------------
 static SHORT (WINAPI* o_GetAsyncKeyState)(int) = nullptr;
 static SHORT WINAPI h_GetAsyncKeyState(int vk) {
   SHORT r = o_GetAsyncKeyState(vk);
@@ -52,6 +64,35 @@ static void h_PushFrame(void* self, uint8_t* frame) {
     if (n == 1 || n % 250 == 0) Log("frames flagged radio: %u", n);
   }
   o_PushFrame(self, frame);
+}
+
+// ---------------- приём ----------------
+static void (*o_ProcessFrame)(void*, uint8_t*, const uint8_t*) = nullptr;
+static void h_ProcessFrame(void* self, uint8_t* ch, const uint8_t* f) {
+  if (f && ch >= (uint8_t*)self && !(f[0] & kFlagStop)) {
+    size_t d = (size_t)(ch - (uint8_t*)self);
+    if (d % kChannelStride == 0 && d / kChannelStride < kMaxSlots) {
+      int slot = (int)(d / kChannelStride);
+      if (f[0] & kFlagRadio) {
+        g_radioUntil[slot].store(GetTickCount64() + 500);
+        uint32_t n = g_rxCount[slot].fetch_add(1) + 1;
+        if (n == 1 || n % 250 == 0) Log("RX radio frames from slot %d: %u", slot, n);
+      } else {
+        g_radioUntil[slot].store(0);
+      }
+    }
+  }
+  o_ProcessFrame(self, ch, f);
+}
+
+static void (*o_SetSpeakerPos)(void*, int, float, float, float, bool) = nullptr;
+static void h_SetSpeakerPos(void* self, int slot, float x, float y, float z, bool valid) {
+  if (valid && slot >= 0 && slot < kMaxSlots && GetTickCount64() < g_radioUntil[slot].load()) {
+    // говорящий по рации "стоит" в точке слушателя: расстояние 0 => полная громкость (направление звука игра берёт сама)
+    const float* L = (const float*)((const uint8_t*)self + kListenerPos);
+    x = L[0]; y = L[1]; z = L[2];
+  }
+  o_SetSpeakerPos(self, slot, x, y, z, valid);
 }
 
 static bool Matches(uintptr_t addr, const uint8_t* sig, size_t n) {
@@ -77,14 +118,16 @@ static DWORD WINAPI Worker(LPVOID) {
   char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
   char p[MAX_PATH]; snprintf(p, MAX_PATH, "%s\\MultivoidRadio.log", g_dir);
   g_log = fopen(p, "w");
-  Log("MultivoidRadio stage1 started");
+  Log("MultivoidRadio stage2 started");
 
   for (int i = 0; i < 480 && !g_mvBase; ++i) { g_mvBase = FindMultivoid(); if (!g_mvBase) Sleep(500); }
   if (!g_mvBase) { Log("Multivoid module not found -- giving up"); return 0; }
   Log("Multivoid module at %p", (void*)g_mvBase);
 
-  if (!Matches(g_mvBase + kRvaPushFrame, kSigPushFrame, sizeof(kSigPushFrame)) ||
-      !Matches(g_mvBase + kRvaPttSite,   kSigPttSite,   sizeof(kSigPttSite))) {
+  if (!Matches(g_mvBase + kRvaPushFrame,     kSigPushFrame,     sizeof(kSigPushFrame)) ||
+      !Matches(g_mvBase + kRvaPttSite,       kSigPttSite,       sizeof(kSigPttSite)) ||
+      !Matches(g_mvBase + kRvaProcessFrame,  kSigProcessFrame,  sizeof(kSigProcessFrame)) ||
+      !Matches(g_mvBase + kRvaSetSpeakerPos, kSigSetSpeakerPos, sizeof(kSigSetSpeakerPos))) {
     Log("UNSUPPORTED Multivoid build (signatures differ from 0.9.292) -- hooks NOT installed");
     return 0;
   }
@@ -93,7 +136,9 @@ static DWORD WINAPI Worker(LPVOID) {
   MH_Initialize();
   HMODULE u32 = GetModuleHandleA("user32.dll");
   bool ok = MH_CreateHook((void*)GetProcAddress(u32, "GetAsyncKeyState"), (void*)h_GetAsyncKeyState, (void**)&o_GetAsyncKeyState) == MH_OK
-         && MH_CreateHook((void*)(g_mvBase + kRvaPushFrame), (void*)h_PushFrame, (void**)&o_PushFrame) == MH_OK
+         && MH_CreateHook((void*)(g_mvBase + kRvaPushFrame),     (void*)h_PushFrame,     (void**)&o_PushFrame) == MH_OK
+         && MH_CreateHook((void*)(g_mvBase + kRvaProcessFrame),  (void*)h_ProcessFrame,  (void**)&o_ProcessFrame) == MH_OK
+         && MH_CreateHook((void*)(g_mvBase + kRvaSetSpeakerPos), (void*)h_SetSpeakerPos, (void**)&o_SetSpeakerPos) == MH_OK
          && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
   Log("hooks installed: %s", ok ? "yes" : "NO");
 
