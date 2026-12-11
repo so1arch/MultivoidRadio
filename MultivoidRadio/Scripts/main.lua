@@ -1,13 +1,14 @@
--- MultivoidRadio v0.4: сообщает DLL (через файлы рядом с игрой):
+-- MultivoidRadio v0.5: сообщает DLL (через файлы рядом с игрой):
 --   MultivoidRadio.state -- зажата ли ЛКМ с пультом в руках (передача),
 --   MultivoidRadio.has   -- есть ли у этого игрока пульт (в руках ИЛИ в инвентаре) -- нужен, чтобы СЛЫШАТЬ рацию.
--- Оптимизация: объекты игрока/инвентаря кэшируются, полный поиск по всем объектам (FindAllOf) делается только
--- когда кэш пропал, и не чаще раза в 5 секунд. Обычный тик -- несколько чтений полей и один вызов проверки инвентаря.
+-- Без постоянного опроса: проверка "есть ли пульт" запускается СОБЫТИЯМИ (положили/взяли/переложили предмет в
+-- хотбаре) и редким страховочным таймером (раз в 10 с). Объекты игрока/инвентаря кэшируются.
+-- Если одна проверка займёт больше 1 мс, в UE4SS.log появится строка "slow update" (для диагностики).
 local STATE_FILE = "MultivoidRadio.state"
 local HAS_FILE   = "MultivoidRadio.has"
 local REMOTE_NAME  = "prop_tvremote"
 local REMOTE_CLASS = "/Game/objects/prop_tvremote.prop_tvremote_C"
-local POLL_MS = 750
+local SAFETY_POLL_MS = 10000   -- страховочная проверка, на случай пропущенного события
 
 local function writeFile(path, on)
   local f = io.open(path, "w")
@@ -110,8 +111,8 @@ local function inInventory()
   return nil
 end
 
--- ---------------- опрос ----------------
-local lastHas, falseStreak = nil, 0
+-- ---------------- проверка ----------------
+local lastHas = nil
 local function describe(o)
   if not valid(o) then return "nil" end
   local ok, n = pcall(function() return o:GetClass():GetFullName() end)
@@ -119,6 +120,8 @@ local function describe(o)
 end
 
 local function updateHas()
+  local t0 = os.clock()
+  local wasScan = (not valid(cache.player)) or (not valid(cache.inv))
   refresh()
   local has, why = false, nil
   local p = cache.player
@@ -126,13 +129,10 @@ local function updateHas()
     why = inHands(p) or inInventory()
     has = (why ~= nil)
   end
-  -- защита от мигания в момент перекладывания пульта рука <-> инвентарь: "нет" только после 2 проверок подряд
-  if has then falseStreak = 0 else falseStreak = falseStreak + 1 end
-  local effective = has or (lastHas == true and falseStreak < 2)
-  if effective ~= lastHas then
-    lastHas = effective
-    writeFile(HAS_FILE, effective)
-    if effective then
+  if has ~= lastHas then
+    lastHas = has
+    writeFile(HAS_FILE, has)
+    if has then
       print(string.format("[MultivoidRadio] remote available: true via %s\n", tostring(why)))
     else
       local hold, grab = "nil", "nil"
@@ -143,13 +143,49 @@ local function updateHas()
       print(string.format("[MultivoidRadio] remote available: false (holding=%s grabbing=%s)\n", hold, grab))
     end
   end
+  local dt = (os.clock() - t0) * 1000
+  if dt > 1.0 then print(string.format("[MultivoidRadio] slow update: %.2f ms (full scan: %s)\n", dt, tostring(wasScan))) end
 end
 
-LoopAsync(POLL_MS, function()
+-- проверку вешаем на события, с коротким дебаунсом (несколько событий подряд = одна проверка)
+local pending = false
+local function scheduleCheck(delayMs)
+  if pending then return end
+  pending = true
+  ExecuteWithDelay(delayMs or 250, function()
+    ExecuteInGameThread(function()
+      pending = false
+      pcall(updateHas)
+    end)
+  end)
+end
+
+local function registerInventoryEvents()
+  local names = { "addObject", "takeObj", "moveIndex", "removeVol" }
+  for _, fn in ipairs(names) do
+    local key = "inv_" .. fn
+    if not done[key] then
+      local ok = pcall(RegisterHook, "/Game/objects/propInventory.propInventory_C:" .. fn,
+        function(self) end,                                   -- pre: ничего
+        function(self)                                        -- post: инвентарь уже изменился
+          local isPlayer = false
+          pcall(function() isPlayer = (self:get().Player == true) end)
+          if isPlayer then scheduleCheck(250) end
+        end)
+      if ok then done[key] = true end
+      print(string.format("[MultivoidRadio] hook %s: %s\n", key, tostring(ok)))
+    end
+  end
+end
+
+LoopAsync(SAFETY_POLL_MS, function()
   ExecuteInGameThread(function() pcall(updateHas) end)
   return false
 end)
 
-RegisterHook("/Script/Engine.PlayerController:ClientRestart", function() setState(false); register() end)
+RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
+  setState(false); register(); registerInventoryEvents(); scheduleCheck(1500)
+end)
 NotifyOnNewObject("/Game/objects/prop_tvremote.prop_tvremote_C", function() register() end)
-print("[MultivoidRadio] lua loaded (v0.4)\n")
+NotifyOnNewObject("/Game/objects/propInventory.propInventory_C", function() registerInventoryEvents(); scheduleCheck(1000) end)
+print("[MultivoidRadio] lua loaded (v0.5)\n")
