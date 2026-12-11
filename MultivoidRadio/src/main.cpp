@@ -1,6 +1,7 @@
-// MultivoidRadio v0.2 (stage 2) -- надстройка над Multivoid 0.9.292.
+// MultivoidRadio v0.3 (stage 3) -- надстройка над Multivoid 0.9.292.
 // Передача: ЛКМ с рацией в руках => включает передачу голоса Multi-Void (как PTT) и помечает кадры битом 0x04.
-// Приём:    кадры с битом 0x04 звучат на полной громкости независимо от расстояния (у слушателя тоже должен стоять этот мод).
+// Приём:    кадры с битом 0x04 звучат на полной громкости независимо от расстояния (у слушателя тоже должен стоять этот мод)
+//           -- но только если у слушателя есть пульт (Lua пишет MultivoidRadio.has). Без пульта: обычный голос по расстоянию.
 #include <windows.h>
 #include <psapi.h>
 #include <intrin.h>
@@ -31,6 +32,7 @@ static constexpr uint8_t kFlagStop  = 0x02;
 static FILE* g_log = nullptr;
 static char  g_dir[MAX_PATH];
 static std::atomic<bool> g_radio{false};
+static std::atomic<bool> g_hasRemote{true};   // есть ли у слушателя пульт (по умолчанию да, пока Lua не сообщит)
 static std::atomic<uint32_t> g_framesFlagged{0}, g_pttSpoofs{0};
 static std::atomic<uint64_t> g_radioUntil[kMaxSlots];   // до какого момента (мс) слот говорит по рации
 static std::atomic<uint32_t> g_rxCount[kMaxSlots];
@@ -87,7 +89,8 @@ static void h_ProcessFrame(void* self, uint8_t* ch, const uint8_t* f) {
 
 static void (*o_SetSpeakerPos)(void*, int, float, float, float, bool) = nullptr;
 static void h_SetSpeakerPos(void* self, int slot, float x, float y, float z, bool valid) {
-  if (valid && slot >= 0 && slot < kMaxSlots && GetTickCount64() < g_radioUntil[slot].load()) {
+  if (valid && g_hasRemote.load(std::memory_order_relaxed) && slot >= 0 && slot < kMaxSlots &&
+      GetTickCount64() < g_radioUntil[slot].load()) {
     // говорящий по рации "стоит" в точке слушателя: расстояние 0 => полная громкость (направление звука игра берёт сама)
     const float* L = (const float*)((const uint8_t*)self + kListenerPos);
     x = L[0]; y = L[1]; z = L[2];
@@ -118,7 +121,7 @@ static DWORD WINAPI Worker(LPVOID) {
   char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
   char p[MAX_PATH]; snprintf(p, MAX_PATH, "%s\\MultivoidRadio.log", g_dir);
   g_log = fopen(p, "w");
-  Log("MultivoidRadio stage2 started");
+  Log("MultivoidRadio stage3 started");
 
   for (int i = 0; i < 480 && !g_mvBase; ++i) { g_mvBase = FindMultivoid(); if (!g_mvBase) Sleep(500); }
   if (!g_mvBase) { Log("Multivoid module not found -- giving up"); return 0; }
@@ -143,12 +146,19 @@ static DWORD WINAPI Worker(LPVOID) {
   Log("hooks installed: %s", ok ? "yes" : "NO");
 
   char sp[MAX_PATH]; snprintf(sp, MAX_PATH, "%s\\MultivoidRadio.state", g_dir);
-  bool last = false;
+  char hp[MAX_PATH]; snprintf(hp, MAX_PATH, "%s\\MultivoidRadio.has", g_dir);
+  bool last = false, lastHas = true; int tick = 0;
   for (;;) {                       // опрос файла состояния от Lua
     bool on = false;
     if (FILE* f = fopen(sp, "rb")) { on = (fgetc(f) == '1'); fclose(f); }
     if (on != last) { Log("radio %s", on ? "PRESSED (LMB with radio)" : "released"); last = on; }
     g_radio.store(on);
+    if (++tick % 25 == 0) {          // раз в ~250 мс: есть ли пульт у игрока (файл от Lua; нет файла => считаем, что есть)
+      bool has = true;
+      if (FILE* f = fopen(hp, "rb")) { has = (fgetc(f) == '1'); fclose(f); }
+      if (has != lastHas) { Log("listener has remote: %s", has ? "yes" : "no"); lastHas = has; }
+      g_hasRemote.store(has);
+    }
     Sleep(10);
   }
 }
