@@ -1,6 +1,5 @@
--- MultivoidRadio: сообщает DLL, зажата ли ЛКМ с рацией в руках.
+-- MultivoidRadio v0.1.1: сообщает DLL, зажата ли ЛКМ с рацией (пультом от ТВ) в руках.
 local STATE_FILE = "MultivoidRadio.state"   -- рядом с VotV-Win64-Shipping.exe
-local RADIO_CLASS = "prop_tvremote"        -- предмет-рация (можно заменить)
 
 local function setState(on)
   local f = io.open(STATE_FILE, "w")
@@ -8,22 +7,29 @@ local function setState(on)
 end
 setState(false)
 
-local function isRadio(self)
-  local ok, name = pcall(function() return self:get():GetClass():GetFullName() end)
-  return ok and type(name) == "string" and name:find(RADIO_CLASS, 1, true) ~= nil
+local done = {}
+local function hook(key, path, fn)
+  if done[key] then return end
+  local ok = pcall(RegisterHook, path, fn)
+  if ok then done[key] = true end
+  print(string.format("[MultivoidRadio] hook %s: %s\n", key, tostring(ok)))
 end
 
-local registered = false
 local function register()
-  if registered then return end
-  local ok1 = pcall(RegisterHook, "/Game/objects/prop.prop_C:playerHandUse_LMB",
-    function(self) if isRadio(self) then setState(true) end end)
-  local ok2 = pcall(RegisterHook, "/Game/objects/prop.prop_C:playerHandRelease_LMB",
-    function(self) if isRadio(self) then setState(false) end end)
-  registered = ok1 and ok2
-  print(string.format("[MultivoidRadio] hooks registered: %s\n", tostring(registered)))
+  -- у пульта своя реализация ЛКМ, поэтому хук на prop_C для него не срабатывает
+  hook("remote_use", "/Game/objects/prop_tvremote.prop_tvremote_C:playerHandUse_LMB", function(self)
+    print("[MultivoidRadio] LMB DOWN on remote\n")
+    setState(true)
+  end)
+  -- отпускание ЛКМ: любой предмет (выключить передачу всегда безопасно)
+  hook("prop_release", "/Game/objects/prop.prop_C:playerHandRelease_LMB", function(self)
+    setState(false)
+  end)
+  hook("player_release", "/Game/main/mainPlayer.mainPlayer_C:playerHandRelease_LMB", function(self)
+    setState(false)
+  end)
 end
 
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function() setState(false); register() end)
 NotifyOnNewObject("/Game/objects/prop_tvremote.prop_tvremote_C", function() register() end)
-print("[MultivoidRadio] lua loaded\n")
+print("[MultivoidRadio] lua loaded (v0.1.1)\n")
