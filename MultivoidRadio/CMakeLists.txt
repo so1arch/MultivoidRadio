@@ -18,3 +18,5 @@ target_include_directories(main PRIVATE ${minhook_SOURCE_DIR}/include ${minhook_
 set_target_properties(main PROPERTIES OUTPUT_NAME main)
 
 target_link_libraries(main PRIVATE winmm)
+
+target_compile_definitions(main PRIVATE NOMINMAX)
