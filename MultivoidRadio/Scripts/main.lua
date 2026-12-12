@@ -1,14 +1,13 @@
--- MultivoidRadio v0.5: сообщает DLL (через файлы рядом с игрой):
+-- MultivoidRadio v0.8: сообщает DLL (через файлы рядом с игрой):
 --   MultivoidRadio.state -- зажата ли ЛКМ с пультом в руках (передача),
---   MultivoidRadio.has   -- есть ли у этого игрока пульт (в руках ИЛИ в инвентаре) -- нужен, чтобы СЛЫШАТЬ рацию.
--- Без постоянного опроса: проверка "есть ли пульт" запускается СОБЫТИЯМИ (положили/взяли/переложили предмет в
--- хотбаре) и редким страховочным таймером (раз в 10 с). Объекты игрока/инвентаря кэшируются.
--- Если одна проверка займёт больше 1 мс, в UE4SS.log появится строка "slow update" (для диагностики).
+--   MultivoidRadio.has   -- есть ли у этого игрока пульт (в инвентаре или в руках) -- нужен, чтобы СЛЫШАТЬ рацию.
+-- "В руках" определяется событиями самой игры (playerHoldPost / playerUnequip у предмета), а не опросом.
+-- Проверки запускаются событиями + редким страховочным таймером; объекты кэшируются.
 local STATE_FILE = "MultivoidRadio.state"
 local HAS_FILE   = "MultivoidRadio.has"
 local REMOTE_NAME  = "prop_tvremote"
 local REMOTE_CLASS = "/Game/objects/prop_tvremote.prop_tvremote_C"
-local SAFETY_POLL_MS = 10000   -- страховочная проверка, на случай пропущенного события
+local SAFETY_POLL_MS = 10000
 
 local function writeFile(path, on)
   local f = io.open(path, "w")
@@ -19,59 +18,17 @@ writeFile(HAS_FILE, false)
 
 local stateOn = false
 local function setState(on)
-  if on == stateOn then return end          -- не пишем файл, если ничего не изменилось
+  if on == stateOn then return end
   stateOn = on
   writeFile(STATE_FILE, on)
 end
 
-local done = {}
-local function hook(key, path, fn)
-  if done[key] then return end
-  local ok = pcall(RegisterHook, path, fn)
-  if ok then done[key] = true end
-  print(string.format("[MultivoidRadio] hook %s: %s\n", key, tostring(ok)))
-end
-
-local function register()
-  hook("remote_use", "/Game/objects/prop_tvremote.prop_tvremote_C:playerHandUse_LMB", function(self) setState(true) end)
-  hook("prop_release", "/Game/objects/prop.prop_C:playerHandRelease_LMB", function(self) setState(false) end)
-  hook("player_release", "/Game/main/mainPlayer.mainPlayer_C:playerHandRelease_LMB", function(self) setState(false) end)
-end
-
--- ---------------- кэш объектов ----------------
-local cache = { player = nil, inv = nil, cls = nil, lastScan = -100 }
 local function valid(o)
   if o == nil then return false end
   local ok, v = pcall(function() return o:IsValid() end)
   return ok and v == true
 end
 
-local function refresh()
-  if valid(cache.player) and valid(cache.inv) then return end
-  local now = os.clock()
-  if now - cache.lastScan < 5 then return end      -- полный поиск не чаще раза в 5 с
-  cache.lastScan = now
-  cache.player, cache.inv = nil, nil
-  local invs = FindAllOf("propInventory_C")
-  if invs then
-    for _, inv in ipairs(invs) do
-      local isPlayer = false
-      pcall(function() isPlayer = (inv.Player == true) end)
-      if isPlayer then
-        cache.inv = inv
-        local ok, owner = pcall(function() return inv.Owner end)   -- владелец инвентаря = НАСТОЯЩИЙ локальный игрок
-        if ok and valid(owner) then cache.player = owner end
-        break
-      end
-    end
-  end
-  if not valid(cache.player) then
-    local p = FindFirstOf("mainPlayer_C")
-    if valid(p) then cache.player = p end
-  end
-end
-
--- пульт ли это (по классу; результат кэшируется по адресу класса)
 local classIsRemote = {}
 local function isRemoteObj(o)
   if not valid(o) then return false end
@@ -88,7 +45,85 @@ local function isRemoteObj(o)
   return ok and res == true
 end
 
+local function unwrap(self)           -- параметр хука -> объект
+  local ok, o = pcall(function() return self:get() end)
+  if ok then return o end
+  return nil
+end
+
+local heldRemote = nil                -- пульт, который игрок сейчас держит в руках (по событиям игры)
+local scheduleCheck
+
+local done = {}
+local function hook(key, path, pre, post)
+  if done[key] then return end
+  local ok = pcall(RegisterHook, path, pre, post)
+  if ok then done[key] = true end
+  print(string.format("[MultivoidRadio] hook %s: %s\n", key, tostring(ok)))
+end
+
+local function register()
+  -- ЛКМ у пульта (своя реализация) -- работает только когда он в руках
+  hook("remote_use", "/Game/objects/prop_tvremote.prop_tvremote_C:playerHandUse_LMB", function(self)
+    local o = unwrap(self); if valid(o) then heldRemote = o end
+    setState(true)
+  end)
+  hook("prop_release", "/Game/objects/prop.prop_C:playerHandRelease_LMB", function(self) setState(false) end)
+  hook("player_release", "/Game/main/mainPlayer.mainPlayer_C:playerHandRelease_LMB", function(self) setState(false) end)
+  -- взяли предмет в руки / убрали из рук (события предмета; фильтр -- только пульт)
+  hook("hold_post", "/Game/objects/prop.prop_C:playerHoldPost", function(self)
+    local o = unwrap(self)
+    if isRemoteObj(o) then heldRemote = o; print("[MultivoidRadio] event: remote taken in hand\n"); scheduleCheck(100) end
+  end)
+  local function released(tag)
+    return function(self)
+      local o = unwrap(self)
+      if isRemoteObj(o) then heldRemote = nil; print("[MultivoidRadio] event: remote " .. tag .. "\n"); scheduleCheck(100) end
+    end
+  end
+  hook("unequip", "/Game/objects/prop.prop_C:playerUnequip", released("unequip"))
+  hook("unequpped", "/Game/objects/prop.prop_C:unequpped", released("unequpped"))
+  hook("throw", "/Game/main/mainPlayer.mainPlayer_C:throwHoldingProp", function(self)
+    if heldRemote ~= nil then heldRemote = nil; print("[MultivoidRadio] event: throw\n"); scheduleCheck(100) end
+  end)
+end
+
+-- ---------------- кэш игрока/инвентаря ----------------
+local cache = { player = nil, inv = nil, cls = nil, lastScan = -100, scanGap = 5 }
+local function refresh()
+  if valid(cache.player) and valid(cache.inv) then return end
+  local now = os.clock()
+  if now - cache.lastScan < cache.scanGap then return end   -- не ищем слишком часто (в меню инвентаря нет)
+  cache.lastScan = now
+  local invs = FindAllOf("propInventory_C")
+  if invs then
+    for _, inv in ipairs(invs) do
+      local isPlayer = false
+      pcall(function() isPlayer = (inv.Player == true) end)
+      if isPlayer then
+        cache.inv = inv
+        local ok, owner = pcall(function() return inv.Owner end)
+        if ok and valid(owner) then cache.player = owner end
+        break
+      end
+    end
+  end
+  if not valid(cache.player) then
+    local p = FindFirstOf("mainPlayer_C")
+    if valid(p) then cache.player = p end
+  end
+  if valid(cache.inv) then cache.scanGap = 5 else cache.scanGap = math.min(60, cache.scanGap * 2) end
+end
+
+-- ---------------- источники "пульт у игрока" ----------------
 local function inHands(p)
+  -- Главный источник: события игры (playerHoldPost -> в руках, playerUnequip/unequpped/throw -> убрали).
+  -- Расстояние до игрока НЕ проверяем: предмет из хотбара в руках может физически лежать где угодно.
+  if heldRemote ~= nil then
+    if valid(heldRemote) then return "hand(event)" end
+    heldRemote = nil                        -- объект уничтожен (убрали в хотбар / удалили)
+  end
+  if not valid(p) then return nil end
   local function get(name)
     local ok, v = pcall(function() return p[name] end)
     if ok then return v end
@@ -96,8 +131,6 @@ local function inHands(p)
   end
   if isRemoteObj(get("holding_actor")) then return "hand(holding_actor)" end
   if isRemoteObj(get("grabbing_actor")) then return "hand(grabbing_actor)" end
-  local okn, nm = pcall(function() return p.holding_name:ToString() end)
-  if okn and type(nm) == "string" and nm:lower():find("tvremote", 1, true) then return "hand(holding_name)" end
   return nil
 end
 
@@ -113,43 +146,32 @@ end
 
 -- ---------------- проверка ----------------
 local lastHas = nil
-local function describe(o)
-  if not valid(o) then return "nil" end
-  local ok, n = pcall(function() return o:GetClass():GetFullName() end)
-  return ok and tostring(n) or "?"
-end
+local pending, recheck = false, false
 
 local function updateHas()
   local t0 = os.clock()
   local wasScan = (not valid(cache.player)) or (not valid(cache.inv))
   refresh()
-  local has, why = false, nil
   local p = cache.player
-  if valid(p) then
-    why = inHands(p) or inInventory()
-    has = (why ~= nil)
+  local why = inHands(p) or inInventory()
+  local has = (why ~= nil)
+  -- "нет" фиксируем только после повторной проверки через 0.7 с (момент перекладывания рука <-> инвентарь)
+  if (not has) and lastHas == true and not recheck then
+    recheck = true
+    scheduleCheck(700)
+    return
   end
+  recheck = false
   if has ~= lastHas then
     lastHas = has
     writeFile(HAS_FILE, has)
-    if has then
-      print(string.format("[MultivoidRadio] remote available: true via %s\n", tostring(why)))
-    else
-      local hold, grab = "nil", "nil"
-      if valid(p) then
-        local ok1, h = pcall(function() return p.holding_actor end); if ok1 then hold = describe(h) end
-        local ok2, g = pcall(function() return p.grabbing_actor end); if ok2 then grab = describe(g) end
-      end
-      print(string.format("[MultivoidRadio] remote available: false (holding=%s grabbing=%s)\n", hold, grab))
-    end
+    print(string.format("[MultivoidRadio] remote available: %s%s\n", tostring(has), why and (" via " .. why) or ""))
   end
   local dt = (os.clock() - t0) * 1000
-  if dt > 1.0 then print(string.format("[MultivoidRadio] slow update: %.2f ms (full scan: %s)\n", dt, tostring(wasScan))) end
+  if dt > 1.5 then print(string.format("[MultivoidRadio] slow update: %.2f ms (full scan: %s)\n", dt, tostring(wasScan))) end
 end
 
--- проверку вешаем на события, с коротким дебаунсом (несколько событий подряд = одна проверка)
-local pending = false
-local function scheduleCheck(delayMs)
+scheduleCheck = function(delayMs)
   if pending then return end
   pending = true
   ExecuteWithDelay(delayMs or 250, function()
@@ -161,16 +183,21 @@ local function scheduleCheck(delayMs)
 end
 
 local function registerInventoryEvents()
-  local names = { "addObject", "takeObj", "moveIndex", "removeVol" }
-  for _, fn in ipairs(names) do
+  for _, fn in ipairs({ "addObject", "takeObj", "moveIndex", "removeVol" }) do
     local key = "inv_" .. fn
     if not done[key] then
       local ok = pcall(RegisterHook, "/Game/objects/propInventory.propInventory_C:" .. fn,
-        function(self) end,                                   -- pre: ничего
-        function(self)                                        -- post: инвентарь уже изменился
+        function(self) end,
+        function(self)
+          local inv = unwrap(self)
           local isPlayer = false
-          pcall(function() isPlayer = (self:get().Player == true) end)
-          if isPlayer then scheduleCheck(250) end
+          pcall(function() isPlayer = (inv.Player == true) end)
+          if isPlayer then
+            cache.inv = inv                                   -- запоминаем инвентарь игрока без поиска по всем объектам
+            local ok2, owner = pcall(function() return inv.Owner end)
+            if ok2 and valid(owner) then cache.player = owner end
+            scheduleCheck(250)
+          end
         end)
       if ok then done[key] = true end
       print(string.format("[MultivoidRadio] hook %s: %s\n", key, tostring(ok)))
@@ -184,8 +211,9 @@ LoopAsync(SAFETY_POLL_MS, function()
 end)
 
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
-  setState(false); register(); registerInventoryEvents(); scheduleCheck(1500)
+  setState(false); heldRemote = nil
+  register(); registerInventoryEvents(); scheduleCheck(1500)
 end)
-NotifyOnNewObject("/Game/objects/prop_tvremote.prop_tvremote_C", function() register() end)
+NotifyOnNewObject(REMOTE_CLASS, function() register() end)
 NotifyOnNewObject("/Game/objects/propInventory.propInventory_C", function() registerInventoryEvents(); scheduleCheck(1000) end)
-print("[MultivoidRadio] lua loaded (v0.5)\n")
+print("[MultivoidRadio] lua loaded (v0.7)\n")
