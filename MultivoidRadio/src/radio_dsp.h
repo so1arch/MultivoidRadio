@@ -1,11 +1,24 @@
 // radio_dsp.h -- обработка голоса "рации" и синтез звуков по ТЗ (radio-sound-spec.md).
 // Без зависимостей от Windows: проверяется отдельным тестом.
 #pragma once
+// windows.h определяет макросы min/max, которые ломают std::min/std::max -- убираем их (на случай любого порядка include)
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 namespace radio {
 constexpr double kPi = 3.14159265358979323846;
